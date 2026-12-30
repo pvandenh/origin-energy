@@ -29,6 +29,11 @@ EV_ICHARGE_BASE = "https://www.originenergy.com.au/ev-icharge/api/v2"
 # same Bearer token as EV iCharge) ---
 SPIKE_BASE = "https://www.originenergy.com.au/spike-v2/api/v1"
 
+# --- Home energy monitor / Origin Loop (battery VPP). Same-origin on
+# www.originenergy.com.au, same Bearer token as EV iCharge. ---
+VPP_BASE = "https://www.originenergy.com.au/my-account/vpp/api"
+VPP_GRAPHQL_URL = f"{VPP_BASE}/graphql"
+
 # --- Config entry keys ---
 CONF_AUTH0_COOKIE = "auth0_cookie"
 CONF_ORIGIN_ACCOUNT_ID = "origin_account_id"
@@ -39,3 +44,7 @@ CONF_ORIGIN_ACCOUNT_ID = "origin_account_id"
 ACCOUNT_SCAN_INTERVAL_HOURS = 6
 EV_SCAN_INTERVAL_MINUTES = 5
 SPIKE_SCAN_INTERVAL_MINUTES = 5
+# Live battery/solar/load/grid power - Origin's figures refresh about once a minute.
+MONITOR_SCAN_INTERVAL_MINUTES = 1
+# Today's energy mix, savings, VPP credits and event history move slowly.
+VPP_SCAN_INTERVAL_MINUTES = 15

@@ -91,6 +91,35 @@ class OriginEnergyEntity(CoordinatorEntity):
         )
 
 
+class OriginEnergyMonitorEntity(CoordinatorEntity):
+    """Base entity for the Home energy monitor (Origin Loop battery / VPP).
+
+    Its own HA device, linked to the account device, since it represents the
+    physical battery system rather than the billing account. Unique ids use
+    the Origin account id (not the NMI) so nothing meter-identifying ends up
+    in the entity registry.
+    """
+
+    _attr_has_entity_name = True
+
+    def __init__(
+        self,
+        coordinator: DataUpdateCoordinator,
+        origin_account_id: str,
+        description: EntityDescription,
+    ) -> None:
+        super().__init__(coordinator)
+        self.entity_description = description
+        self._attr_unique_id = f"{origin_account_id}_{description.key}"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, f"{origin_account_id}_home_energy_monitor")},
+            name="Home energy monitor",
+            manufacturer="Origin Energy",
+            model="Origin Loop",
+            via_device=(DOMAIN, origin_account_id),
+        )
+
+
 class OriginEnergyVehicleEntity(CoordinatorEntity):
     """Base entity for one EV iCharge vehicle.
 

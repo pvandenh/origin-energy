@@ -16,7 +16,14 @@ from typing import Any
 import aiohttp
 
 from .auth import OriginEnergyAuth
-from .const import API_BASE, EV_ICHARGE_BASE, GRAPHQL_URL, SPIKE_BASE
+from .const import (
+    API_BASE,
+    EV_ICHARGE_BASE,
+    GRAPHQL_URL,
+    SPIKE_BASE,
+    VPP_BASE,
+    VPP_GRAPHQL_URL,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -88,6 +95,85 @@ query AccountUsageQuery($agreementId: String!, $type: ServiceType!, $timeUnit: U
       }
     }
   }
+}
+"""
+
+# Only the BATTERY feature is needed: its featureId is "<something>_<nmi>",
+# and the portal's battery widget uses the part after the underscore as the
+# id for the live-state endpoint.
+USER_CONTEXT_QUERY = """
+query UserContextQuery {
+  viewer {
+    digital {
+      features {
+        featureId
+        type
+        status
+      }
+    }
+  }
+}
+"""
+
+# Captured verbatim from the portal (including the __typename selections its
+# GraphQL client adds). Unlike the queries above, this one is sent to a
+# same-origin proxy (www.originenergy.com.au/my-account/vpp/api/graphql), so
+# it is kept exactly as the portal sends it rather than trimmed.
+VPP_QUERY = """
+query VPPQueryGQL {
+  viewer {
+    service {
+      location {
+        timezone
+        __typename
+      }
+      vpp {
+        ...CustType
+        ...Discharged
+        ...Credits
+        ...EventHistory
+        __typename
+      }
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment CustType on Vpp {
+  customerType
+  __typename
+}
+
+fragment Discharged on Vpp {
+  discharged {
+    total
+    __typename
+  }
+  __typename
+}
+
+fragment Credits on Vpp {
+  credits {
+    amount
+    __typename
+  }
+  __typename
+}
+
+fragment EventHistory on Vpp {
+  eventHistory {
+    events {
+      startDate
+      endDate
+      direction
+      energyKWH
+      credit
+      __typename
+    }
+    __typename
+  }
+  __typename
 }
 """
 
@@ -317,6 +403,67 @@ class OriginEnergyApiClient:
             f"{SPIKE_BASE}/dashboard-page", headers_kind="ev"
         )
 
+    # -- Home energy monitor / Origin Loop (battery VPP) --------------------
+    # Same-origin on www.originenergy.com.au under /my-account/vpp/api, same
+    # Bearer token and "ev" header set. The portal keys its live-state call on
+    # the battery's NMI, which it derives from the BATTERY feature id.
+
+    async def async_get_battery_nmi(self) -> str | None:
+        """NMI of the account's active battery, or None if it has no battery.
+
+        UserContextQuery lists the account's digital features; the BATTERY one
+        has featureId "<something>_<nmi>" (observed: "5603970_41023242685").
+        """
+        payload = {
+            "operationName": "UserContextQuery",
+            "variables": {},
+            "query": USER_CONTEXT_QUERY,
+        }
+        result = await self._async_post_graphql(payload)
+        features = (((result.get("viewer") or {}).get("digital") or {}).get("features")) or []
+        for feature in features:
+            if feature.get("type") != "BATTERY" or feature.get("status") == "INACTIVE":
+                continue
+            feature_id = feature.get("featureId") or ""
+            if "_" in feature_id:
+                return feature_id.rsplit("_", 1)[1] or None
+        return None
+
+    async def async_get_battery_state(self, nmi: str) -> dict[str, Any]:
+        """Live monitor reading. Observed shape:
+
+            {"customerType": "byo", "updatedAt": "2026-12-30T21:55:02.000Z",
+             "batteryKwh": 0.239, "currentLoadKwh": 0.86, "gridKwh": 0,
+             "solarKwh": 1.099, "batteryCharge": 70.2, "postcode": "2250"}
+
+        Despite the "Kwh" names these are instantaneous power in kW: in both
+        captured samples solar == load + battery (1.099 = 0.86 + 0.239).
+        """
+        return await self._async_get(f"{VPP_BASE}/state/{nmi}", headers_kind="ev")
+
+    async def async_get_vpp_energy_independence(self, period: str = "day") -> dict[str, Any]:
+        """Where the home's energy came from over the period (kWh and %)."""
+        return await self._async_get(
+            f"{VPP_BASE}/energy-independence?period={period}&appName=battery",
+            headers_kind="ev",
+        )
+
+    async def async_get_vpp_savings_details(self) -> dict[str, Any]:
+        return await self._async_get(f"{VPP_BASE}/savings-details", headers_kind="ev")
+
+    async def async_get_vpp_savings_history(self) -> list[dict[str, Any]]:
+        """Monthly savings, oldest first (12-13 entries, last = current month)."""
+        result = await self._async_get(f"{VPP_BASE}/savings-history", headers_kind="ev")
+        return result if isinstance(result, list) else []
+
+    async def async_get_vpp_overview(self) -> dict[str, Any]:
+        """The portal's VPPQueryGQL: discharged total, credits, event history."""
+        payload = {"operationName": "VPPQueryGQL", "variables": {}, "query": VPP_QUERY}
+        result = await self._async_post_graphql(
+            payload, url=VPP_GRAPHQL_URL, headers_kind="ev"
+        )
+        return ((result.get("viewer") or {}).get("service") or {}).get("vpp") or {}
+
     # -- internals ----------------------------------------------------------
 
     async def _async_write(
@@ -382,11 +529,14 @@ class OriginEnergyApiClient:
             data = await resp.json()
         return data.get("data", data)
 
-    async def _async_post_graphql(self, payload: dict[str, Any]) -> dict[str, Any]:
-        headers = await self._headers()
-        async with self._session.post(
-            GRAPHQL_URL, headers=headers, json=payload
-        ) as resp:
+    async def _async_post_graphql(
+        self,
+        payload: dict[str, Any],
+        url: str = GRAPHQL_URL,
+        headers_kind: str = "bff",
+    ) -> dict[str, Any]:
+        headers = await self._headers(kind=headers_kind)
+        async with self._session.post(url, headers=headers, json=payload) as resp:
             if resp.status != 200:
                 body = await resp.text()
                 raise OriginEnergyApiError(

@@ -21,7 +21,9 @@ from .const import (
     CONF_ORIGIN_ACCOUNT_ID,
     DOMAIN,
     EV_SCAN_INTERVAL_MINUTES,
+    MONITOR_SCAN_INTERVAL_MINUTES,
     SPIKE_SCAN_INTERVAL_MINUTES,
+    VPP_SCAN_INTERVAL_MINUTES,
 )
 from .entity import dig
 
@@ -38,6 +40,9 @@ class OriginEnergyRuntimeData:
       - coordinator:    account, billing and daily usage (slow - every few hours)
       - ev_coordinator: EV iCharge vehicles (fast - every few minutes)
       - spike_coordinator: Spike event text (fast - every few minutes)
+      - monitor_coordinator: live home-energy-monitor power (every minute)
+      - vpp_coordinator: today's energy mix, savings, VPP credits/events (slow)
+    The last two exist only if the account has a battery (see below).
 
     Vehicle entities (and the writable time/switch entities) hang off
     ev_coordinator, so a time/switch write only triggers a cheap
@@ -53,6 +58,10 @@ class OriginEnergyRuntimeData:
     ev_coordinator: DataUpdateCoordinator
     spike_coordinator: DataUpdateCoordinator
     client: OriginEnergyApiClient
+    # Home energy monitor (Origin Loop). None for accounts without a battery.
+    monitor_coordinator: DataUpdateCoordinator | None = None
+    vpp_coordinator: DataUpdateCoordinator | None = None
+    battery_nmi: str | None = None
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -186,11 +195,91 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Spike entities if this first fetch succeeded.
     await spike_coordinator.async_refresh()
 
+    # --- Home energy monitor (Origin Loop) -------------------------------
+    # Only for accounts that have a BATTERY feature. The live-state endpoint
+    # is keyed on the battery's NMI, which the portal derives from that
+    # feature's id, so it's looked up here rather than asked for in setup.
+    battery_nmi: str | None = None
+    monitor_coordinator: DataUpdateCoordinator | None = None
+    vpp_coordinator: DataUpdateCoordinator | None = None
+
+    try:
+        battery_nmi = await client.async_get_battery_nmi()
+    except OriginSessionExpired as err:
+        raise ConfigEntryAuthFailed(str(err)) from err
+    except OriginEnergyApiError as err:
+        _LOGGER.debug("Battery lookup failed, skipping home energy monitor: %s", err)
+
+    if battery_nmi:
+
+        async def _async_update_monitor_data() -> dict:
+            try:
+                live = await client.async_get_battery_state(battery_nmi)
+                _persist_rotated_cookie()
+                return {"live": live}
+            except OriginSessionExpired as err:
+                raise ConfigEntryAuthFailed(str(err)) from err
+            except OriginEnergyApiError as err:
+                raise UpdateFailed(str(err)) from err
+
+        async def _async_update_vpp_data() -> dict:
+            # Four independent calls: one failing keeps that part's previous
+            # value rather than blanking everything. Only if all four fail is
+            # the whole update treated as failed.
+            previous = (vpp_coordinator.data if vpp_coordinator else None) or {}
+            fetches = (
+                ("energy_independence", client.async_get_vpp_energy_independence),
+                ("savings_details", client.async_get_vpp_savings_details),
+                ("savings_history", client.async_get_vpp_savings_history),
+                ("vpp", client.async_get_vpp_overview),
+            )
+            data: dict = {}
+            failures = 0
+            try:
+                for key, fetch in fetches:
+                    try:
+                        data[key] = await fetch()
+                    except OriginEnergyApiError as err:
+                        failures += 1
+                        _LOGGER.debug("VPP %s fetch failed, keeping previous: %s", key, err)
+                        data[key] = previous.get(key)
+            except OriginSessionExpired as err:
+                raise ConfigEntryAuthFailed(str(err)) from err
+            if failures == len(fetches):
+                raise UpdateFailed("All VPP endpoints failed")
+            _persist_rotated_cookie()
+            return data
+
+        monitor_coordinator = DataUpdateCoordinator(
+            hass,
+            _LOGGER,
+            config_entry=entry,
+            name=f"{DOMAIN}_monitor",
+            update_method=_async_update_monitor_data,
+            update_interval=timedelta(minutes=MONITOR_SCAN_INTERVAL_MINUTES),
+        )
+        vpp_coordinator = DataUpdateCoordinator(
+            hass,
+            _LOGGER,
+            config_entry=entry,
+            name=f"{DOMAIN}_vpp",
+            update_method=_async_update_vpp_data,
+            update_interval=timedelta(minutes=VPP_SCAN_INTERVAL_MINUTES),
+        )
+        # Never block setup on these (same reasoning as EV and Spike);
+        # sensor.py only creates entities for a coordinator whose first fetch
+        # succeeded.
+        await monitor_coordinator.async_refresh()
+        await vpp_coordinator.async_refresh()
+
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = OriginEnergyRuntimeData(
         coordinator=coordinator,
         ev_coordinator=ev_coordinator,
         spike_coordinator=spike_coordinator,
         client=client,
+        monitor_coordinator=monitor_coordinator,
+        vpp_coordinator=vpp_coordinator,
+        battery_nmi=battery_nmi,
     )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
