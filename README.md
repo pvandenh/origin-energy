@@ -20,6 +20,7 @@ A custom Home Assistant integration for [Origin Energy](https://www.originenergy
 - Today's consumption / feed-in / cost, in kWh and AUD
 - Payment schedule, due bills, transaction count
 - Smart meter and account-state binary sensors
+- Origin Loop / VPP sensors
 - **EV Power Up (EV iCharge)**, per vehicle:
   - Battery level, range, charge status (Unplugged / Charging / Paused / Complete)
   - Target charge time (writable)
