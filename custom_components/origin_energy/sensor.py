@@ -759,6 +759,16 @@ class OriginEnergyMonitorSensor(OriginEnergyMonitorEntity, SensorEntity):
     entity_description: OriginEnergySensorDescription
 
     @property
+    def extra_state_attributes(self) -> dict[str, str] | None:
+        # "Last updated" changes every poll and would flood Activity. HA's
+        # logbook skips any sensor that has a unit_of_measurement attribute,
+        # and timestamp sensors can't declare a real unit, so add an empty
+        # one. Empty also stops the frontend treating the value as a number.
+        if self.entity_description.key == "monitor_last_updated":
+            return {"unit_of_measurement": ""}
+        return None
+
+    @property
     def native_value(self) -> Any:
         return self.entity_description.value_fn(self.coordinator.data)
 
